@@ -143,12 +143,20 @@ test('LiteLLM Gateway mode over HTTPS', { timeout: 25_000 }, async (t) => {
   const beforeStart = (await cli(env, 'doctor')).stdout;
   assert.match(beforeStart, new RegExp(`https port:\\s+${httpsPort} \\(available\\)`));
   assert.match(beforeStart, /http port:\s+disabled/);
+  assert.match(beforeStart, /local proxy:\s+unavailable/);
   assert.match(beforeStart, /HTTP 401 .*authentication required/);
   html = true;
   assert.match((await cli(env, 'doctor')).stdout, /HTTP 200 .*unexpected HTML/);
   html = false;
 
-  await withProxy(t, env, httpsPort, async () => {
+  const { stdout } = await withProxy(t, env, httpsPort, async () => {
+    const trustedHost = { ...env, CLAUDE_OFFICE_HOSTNAME: 'localhost' };
+    const running = (await cli(trustedHost, 'doctor')).stdout;
+    assert.match(running, new RegExp(`https port:\\s+${httpsPort} \\(in use\\)`));
+    assert.match(running, /local proxy:\s+ready \(HTTPS and Office preflight passed\)/);
+    assert.match((await cli(env, 'doctor')).stdout, /local proxy:\s+unavailable/);
+    const otherService = { ...trustedHost, CLAUDE_OFFICE_HTTPS_PORT: String(gatewayPort) };
+    assert.match((await cli(otherService, 'doctor')).stdout, /local proxy:\s+unexpected Office preflight \(HTTP 404\)/);
     for (const [prefix, auth] of [['/anthropic', { 'x-api-key': 'fixture' }], ['', { authorization: 'Bearer fixture' }]]) {
       const models = await request(`${prefix}/v1/models?after_id=a%2fb&limit=1`, {
         headers: { origin: addInOrigin, ...auth },
@@ -213,6 +221,8 @@ test('LiteLLM Gateway mode over HTTPS', { timeout: 25_000 }, async (t) => {
       assert.equal(lastRequest.url, target);
     }
   });
+  assert.match(stdout, /\[claude-office\] \d{4}-\d\d-\d\dT[\d:.]+Z starting proxy on HTTPS port/);
+  assert.match(stdout, /\[claude-office\] \d{4}-\d\d-\d\dT[\d:.]+Z add-in Gateway URL/);
 
   await withProxy(t, env, httpsPort, async () => {
     assert.equal((await cli(env, 'url')).stdout.trim(), savedUrl);
