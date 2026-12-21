@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/f5-sales-demo/claude-office/compare/v0.2.1...v0.3.0) (2026-12-21)
+
+
+### Features
+
+* save an available HTTPS port during setup ([#18](https://github.com/f5-sales-demo/claude-office/issues/18)) ([6c1ef15](https://github.com/f5-sales-demo/claude-office/commit/6c1ef1527ab583415773320be56ca8357a55d7fc))
+
 ## [0.2.1](https://github.com/f5-sales-demo/claude-office/compare/v0.2.0...v0.2.1) (2026-12-21)
 
 
