@@ -105,8 +105,8 @@ claude-office set-upstream https://your-gateway.internal.example --litellm-anthr
 claude-office url
 ```
 
-Paste the printed URL (`https://127-0-0-1.local-ip.sh:8443/anthropic` by default)
-and your gateway API key into the add-in's **Gateway** tab. A connection already
+Paste the printed URL and your gateway API key into the add-in's **Gateway** tab.
+The URL contains your assigned HTTPS port and ends in `/anthropic`. A connection already
 saved with the proxy's root URL also works. The proxy sends model discovery to
 `/openai/v1/models` and Messages to `/anthropic/v1/messages`, preserving the
 add-in's token, query strings, and streaming responses. Native web search
@@ -129,36 +129,73 @@ claude-office url
 
 With transparent forwarding, set the following in the add-in's **Gateway** tab:
 
-- **Gateway URL:** `https://127-0-0-1.local-ip.sh:8443/<your gateway's API path>`
-  (e.g. append `/anthropic` if your gateway serves the Anthropic API under `/anthropic`)
+- **Gateway URL:** use the output of `claude-office url` and replace `<PATH>` with
+  your gateway's API prefix (for example, `/anthropic`). For an API served at
+  the root, remove `<PATH>`.
 - **Token:** your gateway API key
 
 > Connect to the network or VPN that can reach your gateway.
+
+### Listener ports
+
+On first setup, `set-upstream` saves a free HTTPS port. Later setup commands and
+restarts reuse the saved port. Plain HTTP is disabled by default.
+
+If you're upgrading an installation that used the old default and want to keep
+the same Gateway URL, pin port `8443` after upgrading. Use the port already in
+your Gateway URL if yours was different.
+
+```sh
+claude-office set-ports --https-port 8443
+brew services restart claude-office
+```
+
+If the HTTPS port is occupied or you want a different port, save a new assignment
+and update the add-in with the printed URL after restarting.
+
+```sh
+claude-office set-ports --https-port auto
+brew services restart claude-office
+claude-office url
+```
+
+Use `set-ports --http-port <number>` to enable a plain HTTP loopback listener or
+`set-ports --http-port off` to disable it. Both options can be set in one command.
+Enabled ports must be distinct integers from 1 through 65535. An occupied HTTP
+port produces a warning while HTTPS continues to serve the Gateway. Port changes
+take effect on the next restart of the Homebrew service or foreground process.
+`claude-office doctor` reports an active listener's port as in use.
 
 ## Commands
 
 | Command | Description |
 |---|---|
 | `claude-office set-upstream <https-origin> [--litellm-anthropic]` | Configure your gateway origin and optional LiteLLM routing |
+| `claude-office set-ports [--https-port <number\|auto>] [--http-port <number\|off>]` | Save one or both listener settings for the next restart |
 | `claude-office run` | Start the proxy (used by `brew services`) |
 | `claude-office url` | Print the add-in Gateway URL |
 | `claude-office config` | Show the resolved configuration |
-| `claude-office doctor` | Check certificates and gateway reachability. In LiteLLM mode, probe model discovery without sending a token |
+| `claude-office doctor` | Check local port availability, certificates, and gateway reachability. In LiteLLM mode, probe model discovery without sending a token |
 
 ## Configuration
 
-Resolved in this order: environment variable → config file → error.
+Foreground runs apply environment overrides before saved config and defaults.
+The Homebrew service uses the saved settings. `set-upstream` and `set-ports`
+do not save shell overrides.
 
 | Setting | Env var | `config.json` key | Default |
 |---|---|---|---|
 | Gateway origin | `CLAUDE_OFFICE_UPSTREAM` | `upstream` | *(required)* |
-| HTTPS port | `CLAUDE_OFFICE_HTTPS_PORT` | `httpsPort` | `8443` |
-| HTTP port | `CLAUDE_OFFICE_HTTP_PORT` | `httpPort` | `8080` |
+| HTTPS port | `CLAUDE_OFFICE_HTTPS_PORT` | `httpsPort` | Assigned and saved on first setup |
+| HTTP port | `CLAUDE_OFFICE_HTTP_PORT` | `httpPort` | `off` |
 | Hostname | `CLAUDE_OFFICE_HOSTNAME` | `hostname` | `127-0-0-1.local-ip.sh` |
 | LiteLLM Anthropic routing | | `litellmAnthropic` | `false` |
 
 Config lives in `${XDG_CONFIG_HOME:-~/.config}/claude-office/config.json`.
 Run `set-upstream` without the flag to restore transparent forwarding.
+For an environment-only foreground run, set both `CLAUDE_OFFICE_UPSTREAM` and
+`CLAUDE_OFFICE_HTTPS_PORT`. Run `url`, `config`, or `doctor` from the same
+environment to inspect those settings.
 
 ## How the TLS cert works
 

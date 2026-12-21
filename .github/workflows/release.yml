@@ -176,6 +176,8 @@ jobs:
                 1. For LiteLLM with an OpenAI model catalog and Anthropic Messages:
                      claude-office set-upstream https://your-gateway.example.com --litellm-anthropic
                    For transparent forwarding, omit --litellm-anthropic.
+                   First setup saves a free HTTPS port for subsequent restarts.
+                   Plain HTTP is disabled by default.
                    This starts or restarts the background service.
 
                 2. In the Claude for Office add-in, open the Gateway tab and set:
@@ -186,8 +188,12 @@ jobs:
                    In transparent mode, replace <PATH> with your gateway's API prefix
                    or remove it if the API is served at the root.
 
-                Reprint the base URL anytime with:  claude-office url
-                Check gateway reachability with:    claude-office doctor
+                To keep an existing Gateway URL, pin its HTTPS port (formerly 8443 by default):
+                  claude-office set-ports --https-port 8443
+                To assign a new HTTPS port: claude-office set-ports --https-port auto
+                Apply port changes with:    brew services restart claude-office
+                Reprint the Gateway URL:   claude-office url
+                Check ports and upstream:   claude-office doctor
               EOS
             end
           end
