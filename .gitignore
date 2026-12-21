@@ -2,6 +2,7 @@
 *.pem
 *.key
 config.json
+.env
 *.log
 node_modules/
 claude-office

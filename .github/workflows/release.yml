@@ -173,17 +173,18 @@ jobs:
               <<~EOS
                 Quick start (macOS, while on your VPN):
 
-                1. Point it at YOUR gateway (scheme + host only, no path).
-                   This also starts the background service automatically:
-                     claude-office set-upstream https://your-gateway.example.com
+                1. For LiteLLM with an OpenAI model catalog and Anthropic Messages:
+                     claude-office set-upstream https://your-gateway.example.com --litellm-anthropic
+                   For transparent forwarding, omit --litellm-anthropic.
+                   This starts or restarts the background service.
 
                 2. In the Claude for Office add-in, open the Gateway tab and set:
-                     Gateway URL:  https://127-0-0-1.local-ip.sh:8443/anthropic
+                     Gateway URL:  the URL printed by claude-office url
                      Token:        your gateway API key
 
-                   The /anthropic path is the LiteLLM Anthropic passthrough
-                   default. If your gateway serves the Anthropic API under a
-                   different path, change it (or drop it to use the root).
+                   In LiteLLM mode, the default URL ends in /anthropic.
+                   In transparent mode, replace <PATH> with your gateway's API prefix
+                   or remove it if the API is served at the root.
 
                 Reprint the base URL anytime with:  claude-office url
                 Check gateway reachability with:    claude-office doctor
