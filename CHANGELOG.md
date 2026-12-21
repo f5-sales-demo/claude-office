@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/f5-sales-demo/claude-office/compare/v0.2.0...v0.2.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* route Claude for Office requests to LiteLLM APIs ([06b7677](https://github.com/f5-sales-demo/claude-office/commit/06b7677859842e22f0324135404b96d2125f39c3))
+
 ## [0.2.0](https://github.com/f5-sales-demo/claude-office/compare/v0.1.2...v0.2.0) (2026-07-17)
 
 
