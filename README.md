@@ -73,6 +73,20 @@ claude-office url
 Diagnostics and `$(brew --prefix)/var/log/claude-office.log` can show your
 upstream URL. Redact it before sharing output.
 
+### LiteLLM web search across deployments
+
+If a model rejects `encrypted_content` in a `search_result`, use deployment
+IDs from your gateway administrator to pin the model's streaming requests.
+An optional second ID lets the proxy recover searches issued by that deployment.
+
+```sh
+claude-office set-model-deployments MODEL PRIMARY_ID RECOVERY_ID
+brew services restart claude-office
+```
+
+Run `claude-office set-model-deployments MODEL` and restart to clear the pin.
+The service log records failed request status and IDs when available.
+
 ## Upgrade
 
 ```sh

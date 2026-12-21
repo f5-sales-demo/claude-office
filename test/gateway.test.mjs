@@ -302,3 +302,73 @@ test('persistent port settings and loopback bind failures', { timeout: 25_000 },
   });
   assert.deepEqual(saved(), { upstream, litellmAnthropic: true, httpsPort, httpPort: 'off' });
 });
+
+test('LiteLLM streaming Messages retain the issuing search deployment', { timeout: 25_000 }, async (t) => {
+  const { cert, key, env, dir } = fixture(t);
+  const alias = 'fixture-model';
+  const primary = 'primary-id';
+  const alternate = 'alternate-id';
+  const encrypted = 'opaque-fixture-not-for-logs';
+  const requestId = 'req_fixture012345';
+  const received = [];
+  const gateway = https.createServer({ cert: fs.readFileSync(cert), key: fs.readFileSync(key) }, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    received.push({ path: req.url, body, token: req.headers['x-api-key'] });
+    if (body.messages.at(-1).content === 'another invalid request' || (body.messages.length > 1 && body.model !== alternate)) {
+      const message = body.messages.at(-1).content === 'another invalid request'
+        ? 'Invalid max_tokens'
+        : 'messages.1.content.0: Invalid `encrypted_content` in `search_result` block';
+      res.writeHead(400, { 'content-type': 'application/json', 'request-id': requestId });
+      res.end(JSON.stringify({ error: { type: 'invalid_request_error', message } }));
+      return;
+    }
+    const start = `event: message_start\r\ndata: ${JSON.stringify({ type: 'message_start', message: { model: body.model } })}\r\n\r\n`;
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'x-litellm-model-id': body.model });
+    res.write(start.slice(0, 42));
+    setImmediate(() => res.end(start.slice(42) + 'event: message_stop\ndata: {"type":"message_stop"}\n\n'));
+  });
+  const gatewayPort = await listen(gateway);
+  t.after(() => {
+    gateway.closeAllConnections();
+    return promisify(gateway.close.bind(gateway))();
+  });
+  await assert.rejects(cli(env, 'set-model-deployments', alias, primary), { code: 1 });
+  await cli(env, 'set-upstream', `https://localhost:${gatewayPort}`, '--litellm-anthropic');
+  await assert.rejects(cli(env, 'set-model-deployments', alias, primary, primary), { code: 1 });
+  await cli(env, 'set-model-deployments', alias, primary, alternate);
+  const port = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'))).httpsPort;
+  const ask = (messages, stream = true) => httpsRequest(port, cert, '/v1/messages?beta=true', {
+    method: 'POST', headers: { origin: addInOrigin, 'content-type': 'application/json', 'x-api-key': 'private-token-fixture' },
+    body: JSON.stringify({ model: alias, stream, messages }),
+  });
+  const first = [{ role: 'user', content: 'Search the web.' }];
+  const history = [
+    ...first,
+    { role: 'assistant', content: [{ type: 'web_search_tool_result', content: [{ type: 'web_search_result', encrypted_content: encrypted }] }] },
+    { role: 'user', content: 'Use the previous result.' },
+  ];
+  const { stdout } = await withProxy(t, env, port, async () => {
+    const fresh = await ask(first);
+    assert.equal(fresh.status, 200);
+    assert.match(await fresh.text(), /"model":"fixture-model"/);
+    const recovered = await ask(history);
+    assert.equal(recovered.status, 200);
+    assert.match(await recovered.text(), /"model":"fixture-model"/);
+    assert.match(await (await ask(history)).text(), /"model":"fixture-model"/);
+    const bad = await ask([...history.slice(0, 2), { role: 'user', content: 'another invalid request' }]);
+    assert.equal(bad.status, 400);
+    assert.equal((await bad.json()).error.message, 'Invalid max_tokens');
+    await (await ask(first, false)).text();
+  });
+  assert.deepEqual(received.map(({ body }) => body.model), [primary, primary, alternate, alternate, alternate, alias]);
+  assert.deepEqual(received[1].body.messages, history);
+  assert.deepEqual(received[2].body.messages, history);
+  assert.ok(received.every(({ path, token }) => path === '/anthropic/v1/messages?beta=true' && token === 'private-token-fixture'));
+  assert.match(stdout, /reason=encrypted_search_deployment .*retry=alternate/);
+  assert.match(stdout, /status=400 request_id=req_fixture012345 bytes=\d+ elapsed_ms=\d+/);
+  assert.doesNotMatch(stdout, /private-token-fixture|opaque-fixture-not-for-logs|Invalid max_tokens/);
+  await cli(env, 'set-model-deployments', alias);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'config.json'))).modelDeployments, {});
+});
