@@ -26,6 +26,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
+import { pipeline, Transform } from 'node:stream';
 
 const VERSION = '0.3.2'; // x-release-please-version
 
@@ -45,12 +46,17 @@ const OFFICE_ORIGIN = 'https://pivot.claude.ai';
 const AUTO_PORT_COMMAND = 'claude-office set-ports --https-port auto';
 const RESTART_COMMAND = 'brew services restart claude-office';
 const SET_PORTS_USAGE = 'claude-office set-ports [--https-port <number|auto>] [--http-port <number|off>]';
+const SET_DEPLOYMENTS_USAGE = 'claude-office set-model-deployments <model> [<primary-id> [<recovery-id>]]';
 const DEFAULTS = {
   hostname: '127-0-0-1.local-ip.sh', // resolves to 127.0.0.1, matches *.local-ip.sh cert
   allowedOriginSuffixes: ['pivot.claude.ai', 'claude.ai'], // add-in task pane (pivot.claude.ai) + OAuth (claude.ai)
   litellmAnthropic: false,
 };
 const LITELLM_MODELS = '/openai/v1/models';
+const LITELLM_MESSAGES = '/anthropic/v1/messages';
+const MAX_ROUTING_BODY = 16 * 1024 * 1024;
+const MAX_INSPECTION_BYTES = 64 * 1024;
+const TOKEN_CACHE_SIZE = 2048;
 const REFRESH_MS = 7 * 24 * 60 * 60 * 1000;
 const HOP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
   'te', 'trailer', 'transfer-encoding', 'upgrade']);
@@ -129,6 +135,7 @@ function resolveConfig() {
   const cfg = { ...DEFAULTS, ...file };
   const raw = process.env.CLAUDE_OFFICE_UPSTREAM || file.upstream || '';
   cfg.upstream = raw ? normalizeOrigin(raw) : '';
+  if (file.upstream !== cfg.upstream) delete cfg.modelDeployments;
   const httpsPort = process.env.CLAUDE_OFFICE_HTTPS_PORT || file.httpsPort;
   cfg.httpsPort = httpsPort === undefined ? undefined : parsePort(httpsPort, 'HTTPS port');
   cfg.httpPort = parseHttpPort(process.env.CLAUDE_OFFICE_HTTP_PORT || file.httpPort);
@@ -224,41 +231,191 @@ function upstreamPath(req, cfg) {
     return LITELLM_MODELS + query;
   }
   if (req.method === 'POST' && pathname === '/v1/messages') {
-    return '/anthropic/v1/messages' + query;
+    return LITELLM_MESSAGES + query;
   }
   return req.url;
+}
+
+function identityEncoded(headers) {
+  return !headers['content-encoding'] || headers['content-encoding'] === 'identity';
+}
+
+function searchTokenKeys(payload) {
+  const keys = new Set();
+  for (const message of payload.messages) {
+    if (message?.role !== 'assistant' || !Array.isArray(message.content)) continue;
+    for (const block of message.content) {
+      if (block?.type !== 'web_search_tool_result' || !Array.isArray(block.content)) continue;
+      for (const result of block.content) {
+        if (result?.type === 'web_search_result' && typeof result.encrypted_content === 'string' && result.encrypted_content) {
+          keys.add(crypto.createHash('sha256').update(payload.model).update('\0').update(result.encrypted_content).digest('hex'));
+        }
+      }
+    }
+  }
+  return keys;
+}
+
+async function inspectSearchError(response) {
+  if (!identityEncoded(response.headers) || !response.headers['content-type']?.startsWith('application/json') ||
+      Number(response.headers['content-length']) > MAX_INSPECTION_BYTES) return {};
+
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of response.iterator({ destroyOnReturn: false })) {
+    chunks.push(chunk);
+    size += chunk.length;
+    if (size > MAX_INSPECTION_BYTES) return { prefix: Buffer.concat(chunks, size) };
+  }
+  const prefix = Buffer.concat(chunks, size);
+  try {
+    const { error } = JSON.parse(prefix);
+    const invalidSearch = error?.type === 'invalid_request_error' &&
+      /Invalid `?encrypted_content`? in `?search_result`? block/i.test(error.message);
+    const requestId = typeof error?.message === 'string' ? error.message.match(/\breq_[A-Za-z0-9]{8,80}\b/)?.[0] : undefined;
+    return { prefix, invalidSearch, requestId };
+  } catch {
+    return { prefix };
+  }
+}
+
+function restoreStreamModel(model, deployment) {
+  let prefix = Buffer.alloc(0);
+  let found = false;
+  return new Transform({
+    transform(chunk, encoding, callback) {
+      if (found) { callback(null, chunk); return; }
+      prefix = Buffer.concat([prefix, chunk]);
+      let end;
+      while ((end = prefix.indexOf('\n')) !== -1) {
+        const line = prefix.subarray(0, end + 1);
+        prefix = prefix.subarray(end + 1);
+        if (line.length <= MAX_INSPECTION_BYTES && line.subarray(0, 5).toString() === 'data:') {
+          let event;
+          try { event = JSON.parse(line.subarray(5)); } catch { /* forward SSE comments and other data unchanged */ }
+          if (event?.type === 'message_start') {
+            found = true;
+            if (event.message?.model === deployment) {
+              event.message.model = model;
+              const newline = line.at(-2) === 13 ? '\r\n' : '\n';
+              this.push(`data: ${JSON.stringify(event)}${newline}`);
+            } else {
+              this.push(line);
+            }
+            callback(null, prefix);
+            prefix = Buffer.alloc(0);
+            return;
+          }
+        }
+        this.push(line);
+      }
+      if (prefix.length > MAX_INSPECTION_BYTES) {
+        found = true;
+        this.push(prefix);
+        prefix = Buffer.alloc(0);
+      }
+      callback();
+    },
+    flush(callback) { callback(null, prefix); },
+  });
 }
 
 function makeHandler(cfg) {
   const upstreamHost = new URL(cfg.upstream).hostname;
   const upstreamPort = new URL(cfg.upstream).port || 443;
-  return (req, res) => {
+  const routes = new Map(Object.entries(cfg.modelDeployments || {}));
+  const searchDeployments = new Map();
+
+  async function handle(req, res) {
     if (req.method === 'OPTIONS') { res.writeHead(204, corsHeaders(req, cfg)); res.end(); return; }
+    const target = upstreamPath(req, cfg);
+    const messages = cfg.litellmAnthropic && req.method === 'POST' && target.split('?', 1)[0] === LITELLM_MESSAGES;
     const headers = { ...req.headers };
     for (const k of Object.keys(headers)) if (HOP.has(k)) delete headers[k];
     headers.host = upstreamHost;
     headers.origin = cfg.upstream; // an origin the gateway accepts
     delete headers.referer;
 
-    const up = https.request(
-      { host: upstreamHost, port: upstreamPort, method: req.method, path: upstreamPath(req, cfg), headers, servername: upstreamHost },
-      (upRes) => {
-        const out = {};
-        for (const [k, v] of Object.entries(upRes.headers)) {
-          const lk = k.toLowerCase();
-          if (HOP.has(lk) || lk.startsWith('access-control-')) continue;
-          out[k] = v;
-        }
-        Object.assign(out, corsHeaders(req, cfg));
-        res.writeHead(upRes.statusCode, out);
-        upRes.pipe(res);
-      });
-    up.on('error', (err) => {
+    let upstreamRequest;
+    res.once('close', () => { if (!res.writableFinished) upstreamRequest?.destroy(); });
+
+    let body, payload, deployments;
+    const requestBytes = Number(headers['content-length']);
+    if (messages && routes.size && identityEncoded(headers) && Number.isSafeInteger(requestBytes) &&
+        requestBytes > 0 && requestBytes <= MAX_ROUTING_BODY && headers['content-type']?.startsWith('application/json')) {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      body = Buffer.concat(chunks);
+      try { payload = JSON.parse(body); } catch { /* the gateway handles invalid JSON */ }
+      if (payload?.stream === true && Array.isArray(payload.messages)) deployments = routes.get(payload.model);
+    }
+    if (res.destroyed) return;
+
+    const send = (deployment) => new Promise((resolve, reject) => {
+      const routed = deployment ? Buffer.from(JSON.stringify({ ...payload, model: deployment })) : body;
+      const options = deployment ? { ...headers, 'content-length': routed.length, 'accept-encoding': 'identity' } : headers;
+      upstreamRequest = https.request({ host: upstreamHost, port: upstreamPort, method: req.method,
+        path: target, headers: options, servername: upstreamHost }, resolve);
+      upstreamRequest.on('error', reject);
+      if (routed) upstreamRequest.end(routed);
+      else req.pipe(upstreamRequest);
+    });
+
+    const tokens = deployments ? searchTokenKeys(payload) : [];
+    let deployment = deployments?.[0];
+    for (const token of tokens) {
+      if (searchDeployments.has(token)) { deployment = searchDeployments.get(token); break; }
+    }
+    const alternate = deployments?.find((id) => id !== deployment);
+    const started = Date.now();
+    let upstream = await send(deployment);
+    let inspection = {};
+    if (upstream.statusCode === 400 && messages) {
+      inspection = await inspectSearchError(upstream);
+      if (inspection.invalidSearch && alternate && tokens.size && !res.destroyed) {
+        log(`Messages status=400 reason=encrypted_search_deployment request_id=${inspection.requestId || '-'} retry=alternate`);
+        deployment = alternate;
+        upstream = await send(deployment);
+        inspection = upstream.statusCode === 400 ? await inspectSearchError(upstream) : {};
+        if (upstream.statusCode < 300) log(`Messages status=${upstream.statusCode} recovered=encrypted_search_deployment`);
+      }
+    }
+    if (messages && upstream.statusCode >= 400) {
+      const requestId = upstream.headers['request-id'] || upstream.headers['x-request-id'];
+      const safeId = inspection.requestId || (/^req_[A-Za-z0-9]{8,80}$/.test(requestId) ? requestId : '-');
+      log(`Messages status=${upstream.statusCode} request_id=${safeId} bytes=${Number.isSafeInteger(requestBytes) ? requestBytes : '-'} elapsed_ms=${Date.now() - started}`);
+    }
+    const restore = deployment && identityEncoded(upstream.headers) && upstream.headers['content-type']?.startsWith('text/event-stream');
+    if (restore && upstream.statusCode < 300 && upstream.headers['x-litellm-model-id'] === deployment) {
+      for (const token of tokens) {
+        searchDeployments.delete(token);
+        searchDeployments.set(token, deployment);
+        if (searchDeployments.size > TOKEN_CACHE_SIZE) searchDeployments.delete(searchDeployments.keys().next().value);
+      }
+    }
+
+    const out = {};
+    for (const [k, v] of Object.entries(upstream.headers)) {
+      if (HOP.has(k) || k.startsWith('access-control-')) continue;
+      out[k] = v;
+    }
+    if (restore) delete out['content-length'];
+    Object.assign(out, corsHeaders(req, cfg));
+    res.writeHead(upstream.statusCode, out);
+    if (upstream.readableEnded) { res.end(inspection.prefix); return; }
+    if (inspection.prefix) res.write(inspection.prefix);
+    const complete = (err) => { if (err && err.code !== 'ERR_STREAM_PREMATURE_CLOSE') log(`upstream response error: ${err.code || 'stream error'}`); };
+    if (restore) pipeline(upstream, restoreStreamModel(payload.model, deployment), res, complete);
+    else pipeline(upstream, res, complete);
+  }
+
+  return (req, res) => {
+    handle(req, res).catch((err) => {
+      if (res.destroyed) return;
       log(`upstream error: ${err.message}`);
       if (!res.headersSent) res.writeHead(502, corsHeaders(req, cfg));
       res.end(JSON.stringify({ error: 'proxy_upstream_error', detail: err.message }));
     });
-    req.pipe(up);
   };
 }
 
@@ -328,6 +485,7 @@ async function cmdSetUpstream(arg, flags) {
     ? await allocatePort([httpPort])
     : parsePort(cfg.httpsPort, 'HTTPS port');
   checkDistinctPorts(cfg.httpsPort, httpPort);
+  if (cfg.upstream !== origin) delete cfg.modelDeployments;
   cfg.upstream = origin;
   if (litellmAnthropic) cfg.litellmAnthropic = true;
   else delete cfg.litellmAnthropic;
@@ -360,6 +518,22 @@ async function cmdSetPorts(args) {
   cfg.httpPort = httpPort;
   writeConfigFile(cfg);
   log(`saved ports (HTTPS: ${httpsPort ?? 'unconfigured'}, HTTP: ${httpPort})`);
+  log(`apply on restart: ${RESTART_COMMAND} (or restart a foreground run)`);
+}
+
+function cmdSetModelDeployments(model, ids) {
+  const identifier = /^[A-Za-z0-9_][A-Za-z0-9_./:-]{0,159}$/;
+  if (!model || !identifier.test(model) || ids.length > 2 ||
+      ids.some((id) => !identifier.test(id) || id === model) || new Set(ids).size !== ids.length) {
+    die(`usage: ${SET_DEPLOYMENTS_USAGE}`);
+  }
+  const cfg = readConfigFile();
+  if (!cfg.litellmAnthropic) die('Configure LiteLLM Anthropic routing before setting model deployments.');
+  cfg.modelDeployments = { ...cfg.modelDeployments };
+  if (ids.length) cfg.modelDeployments = { ...cfg.modelDeployments, [model]: ids };
+  else delete cfg.modelDeployments[model];
+  writeConfigFile(cfg);
+  log(`saved deployment settings for ${model}`);
   log(`apply on restart: ${RESTART_COMMAND} (or restart a foreground run)`);
 }
 
@@ -476,6 +650,8 @@ Usage:
                                      Configure your gateway and optionally enable LiteLLM routing
   ${SET_PORTS_USAGE}
                                      Save listener settings (first setup assigns HTTPS; HTTP defaults to off)
+  ${SET_DEPLOYMENTS_USAGE}
+                                     Pin a LiteLLM model for streaming Messages, or clear its pin
   claude-office run                  Start the proxy (used by 'brew services')
   claude-office url                  Print the add-in Gateway URL
   claude-office config              Show resolved config
@@ -491,6 +667,7 @@ switch (cmd || 'run') {
   case 'run': await cmdRun(); break;
   case 'set-upstream': await cmdSetUpstream(args[0], args.slice(1)); break;
   case 'set-ports': await cmdSetPorts(args); break;
+  case 'set-model-deployments': cmdSetModelDeployments(args[0], args.slice(1)); break;
   case 'config': cmdConfig(); break;
   case 'url': cmdUrl(); break;
   case 'doctor': await cmdDoctor(); break;
