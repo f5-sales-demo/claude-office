@@ -27,7 +27,7 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 
-const VERSION = '0.3.0'; // x-release-please-version
+const VERSION = '0.3.1'; // x-release-please-version
 
 const DIR = process.env.CLAUDE_OFFICE_DIR
   || path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'claude-office');

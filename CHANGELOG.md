@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/f5-sales-demo/claude-office/compare/v0.3.0...v0.3.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **ci:** validate notarization and build the requested release tag ([#23](https://github.com/f5-sales-demo/claude-office/issues/23)) ([332163d](https://github.com/f5-sales-demo/claude-office/commit/332163db363ccd166ca1e59aba235d66f5e907be))
+
 ## [0.3.0](https://github.com/f5-sales-demo/claude-office/compare/v0.2.1...v0.3.0) (2026-12-21)
 
 
