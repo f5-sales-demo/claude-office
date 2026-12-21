@@ -28,7 +28,7 @@ import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { pipeline, Transform } from 'node:stream';
 
-const VERSION = '0.3.2'; // x-release-please-version
+const VERSION = '0.3.3'; // x-release-please-version
 
 const DIR = process.env.CLAUDE_OFFICE_DIR
   || path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'claude-office');

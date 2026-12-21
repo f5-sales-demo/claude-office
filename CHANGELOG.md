@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.3](https://github.com/f5-sales-demo/claude-office/compare/v0.3.2...v0.3.3) (2026-12-21)
+
+
+### Bug Fixes
+
+* preserve LiteLLM web-search deployment affinity ([#31](https://github.com/f5-sales-demo/claude-office/issues/31)) ([7b8b946](https://github.com/f5-sales-demo/claude-office/commit/7b8b94625166a3e5906e8f6764d5c6e6080297eb))
+
 ## [0.3.2](https://github.com/f5-sales-demo/claude-office/compare/v0.3.1...v0.3.2) (2026-12-21)
 
 
