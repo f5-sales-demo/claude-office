@@ -8,7 +8,7 @@ on:
 
 jobs:
   smoke:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -19,6 +19,9 @@ jobs:
 
       - name: Compile
         run: bun build ./proxy.mjs --compile --outfile claude-office
+
+      - name: Gateway integration tests
+        run: CLAUDE_OFFICE_TEST_BINARY="$PWD/claude-office" node --test test/gateway.test.mjs
 
       - name: CLI smoke tests
         run: |

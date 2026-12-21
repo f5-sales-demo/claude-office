@@ -43,7 +43,9 @@ const DEFAULTS = {
   httpPort: 8080,
   hostname: '127-0-0-1.local-ip.sh', // resolves to 127.0.0.1, matches *.local-ip.sh cert
   allowedOriginSuffixes: ['pivot.claude.ai', 'claude.ai'], // add-in task pane (pivot.claude.ai) + OAuth (claude.ai)
+  litellmAnthropic: false,
 };
+const LITELLM_MODELS = '/openai/v1/models';
 const REFRESH_MS = 7 * 24 * 60 * 60 * 1000;
 const HOP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
   'te', 'trailer', 'transfer-encoding', 'upgrade']);
@@ -138,7 +140,24 @@ function corsHeaders(req, cfg) {
   // Only reflect origins on the allowlist (the Claude add-in origins). Other origins
   // get no Access-Control-Allow-Origin, so the browser blocks the cross-origin read.
   if (allowed) { h['access-control-allow-origin'] = origin; h['access-control-allow-credentials'] = 'true'; }
+  if (allowed && cfg.litellmAnthropic) {
+    h['access-control-expose-headers'] = 'request-id, x-request-id, anthropic-request-id, x-litellm-call-id';
+  }
   return h;
+}
+
+function upstreamPath(req, cfg) {
+  if (!cfg.litellmAnthropic) return req.url;
+  const queryStart = req.url.indexOf('?');
+  const pathname = queryStart === -1 ? req.url : req.url.slice(0, queryStart);
+  const query = queryStart === -1 ? '' : req.url.slice(queryStart);
+  if (req.method === 'GET' && (pathname === '/anthropic/v1/models' || pathname === '/v1/models')) {
+    return LITELLM_MODELS + query;
+  }
+  if (req.method === 'POST' && pathname === '/v1/messages') {
+    return '/anthropic/v1/messages' + query;
+  }
+  return req.url;
 }
 
 function makeHandler(cfg) {
@@ -153,7 +172,7 @@ function makeHandler(cfg) {
     delete headers.referer;
 
     const up = https.request(
-      { host: upstreamHost, port: upstreamPort, method: req.method, path: req.url, headers, servername: upstreamHost },
+      { host: upstreamHost, port: upstreamPort, method: req.method, path: upstreamPath(req, cfg), headers, servername: upstreamHost },
       (upRes) => {
         const out = {};
         for (const [k, v] of Object.entries(upRes.headers)) {
@@ -175,6 +194,10 @@ function makeHandler(cfg) {
 }
 
 // ---- commands ----------------------------------------------------------------
+function gatewayUrl(cfg) {
+  return `https://${cfg.hostname}:${cfg.httpsPort}${cfg.litellmAnthropic ? '/anthropic' : '<PATH>'}`;
+}
+
 async function cmdRun() {
   const cfg = resolveConfig();
   if (!cfg.upstream) {
@@ -204,16 +227,22 @@ async function cmdRun() {
   httpsServer.listen(cfg.httpsPort, '127.0.0.1', () => log(`HTTPS on https://localhost:${cfg.httpsPort} -> ${cfg.upstream}`));
   httpServer.listen(cfg.httpPort, '127.0.0.1', () => {
     log(`HTTP  on http://localhost:${cfg.httpPort}  -> ${cfg.upstream}`);
-    log(`add-in Gateway URL: https://${cfg.hostname}:${cfg.httpsPort}<your gateway's API path, e.g. /anthropic>`);
+    log(`add-in Gateway URL: ${gatewayUrl(cfg)}`);
   });
   setInterval(() => { provisionPublicCert().catch(() => {}); }, REFRESH_MS).unref();
 }
 
-function cmdSetUpstream(arg) {
-  if (!arg) die('usage: claude-office set-upstream https://your-gateway.internal.example');
+function cmdSetUpstream(arg, flags) {
+  const litellmAnthropic = flags.length === 1 && flags[0] === '--litellm-anthropic';
+  if (!arg || arg.startsWith('-') || (flags.length && !litellmAnthropic)) {
+    die('usage: claude-office set-upstream <https-origin> [--litellm-anthropic]');
+  }
   const origin = normalizeOrigin(arg);
+  if (litellmAnthropic && !origin.startsWith('https://')) die('LiteLLM Anthropic mode requires an HTTPS gateway origin.');
   const cfg = readConfigFile();
   cfg.upstream = origin;
+  if (litellmAnthropic) cfg.litellmAnthropic = true;
+  else delete cfg.litellmAnthropic;
   writeConfigFile(cfg);
   log(`upstream set to ${origin}  (config: ${CONFIG_FILE})`);
   restartService();
@@ -241,8 +270,10 @@ function cmdConfig() {
 
 function cmdUrl() {
   const cfg = resolveConfig();
-  console.log(`https://${cfg.hostname}:${cfg.httpsPort}<PATH>`);
-  console.log('# append your gateway\'s API path (e.g. /anthropic) — the same path your gateway serves.');
+  console.log(gatewayUrl(cfg));
+  if (!cfg.litellmAnthropic) {
+    console.log('# append your gateway\'s API path (e.g. /anthropic) — the same path your gateway serves.');
+  }
 }
 
 async function cmdDoctor() {
@@ -253,8 +284,20 @@ async function cmdDoctor() {
   console.log(`public cert:     ${fs.existsSync(PUB_CERT) ? `present, ~${Math.round(certDaysLeft(PUB_CERT))}d left` : 'absent'}`);
   console.log(`self-signed:     ${fs.existsSync(SELF_CERT) ? 'present' : 'absent'}`);
   if (cfg.upstream) {
-    try { const r = await fetch(cfg.upstream, { method: 'HEAD' }); console.log(`upstream reachable: HTTP ${r.status}`); }
-    catch (e) { console.log(`upstream reachable: NO (${e.message}) — are you on VPN?`); }
+    try {
+      if (cfg.litellmAnthropic) {
+        const r = await fetch(cfg.upstream + LITELLM_MODELS, { redirect: 'manual', signal: AbortSignal.timeout(10_000) });
+        const contentType = r.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+        let result = r.ok && contentType === 'application/json' ? 'JSON response' : 'unexpected response';
+        if (contentType === 'text/html') result = 'unexpected HTML from model discovery';
+        else if (r.status === 401 || r.status === 403) result = 'authentication required (doctor sends no token)';
+        await r.body?.cancel();
+        console.log(`model discovery: HTTP ${r.status} — ${result}`);
+      } else {
+        const r = await fetch(cfg.upstream, { method: 'HEAD' });
+        console.log(`upstream reachable: HTTP ${r.status}`);
+      }
+    } catch (e) { console.log(`upstream reachable: NO (${e.message}) — are you on VPN?`); }
   }
 }
 
@@ -262,7 +305,8 @@ function cmdHelp() {
   console.log(`claude-office — local CORS proxy for the Claude for Office add-in
 
 Usage:
-  claude-office set-upstream <url>   Configure your gateway origin (required, no default)
+  claude-office set-upstream <https-origin> [--litellm-anthropic]
+                                     Configure your gateway and optionally enable LiteLLM routing
   claude-office run                  Start the proxy (used by 'brew services')
   claude-office url                  Print the add-in Gateway URL
   claude-office config              Show resolved config
@@ -273,10 +317,10 @@ Configure your own gateway; nothing is hardcoded:
   claude-office set-upstream https://your-gateway.internal.example`);
 }
 
-const [cmd, arg] = process.argv.slice(2);
+const [cmd, arg, ...flags] = process.argv.slice(2);
 switch (cmd || 'run') {
   case 'run': cmdRun(); break;
-  case 'set-upstream': cmdSetUpstream(arg); break;
+  case 'set-upstream': cmdSetUpstream(arg, flags); break;
   case 'config': cmdConfig(); break;
   case 'url': cmdUrl(); break;
   case 'doctor': cmdDoctor(); break;

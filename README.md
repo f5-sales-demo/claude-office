@@ -17,7 +17,7 @@ allows CORS from its own origin, the browser blocks the request and the add-in r
 
 - answers the CORS preflight locally and injects `Access-Control-Allow-*` headers,
 - rewrites the outbound `Origin` to one your gateway accepts,
-- forwards everything else (streaming included) to **your** gateway,
+- forwards requests and streaming responses to **your** gateway,
 - terminates TLS with a **publicly-trusted** certificate on `127-0-0-1.local-ip.sh`
   (a public wildcard-DNS name that resolves to `127.0.0.1`), so there is **no
   certificate to trust manually** and no `sudo`.
@@ -28,8 +28,8 @@ Nothing about any specific gateway is baked in — **you configure your own endp
 
 Pointing the add-in at a custom endpoint is **officially supported** — the add-in has a
 built-in **Gateway** connection (base URL + token, also settable via the manifest
-`gateway_url` parameter). The *only* thing that breaks is CORS, and the documented,
-supported fix is server-side: **your gateway — or the WAF in front of it — must return**
+`gateway_url` parameter). To allow the Office WebView to reach it, **your gateway
+or the WAF in front of it must return**
 
 - `Access-Control-Allow-Origin: https://pivot.claude.ai` (or `*`) on **every** response,
   including `GET`, `POST`, `OPTIONS`, **and error responses** (setting it only on the
@@ -48,13 +48,12 @@ environment variable, registry key, or supported WebView flag that disables it
 [Microsoft's same-origin guidance for Office Add-ins][ms-cors] and Anthropic's own gateway
 docs.
 
-So this proxy is **not** a shortcut around a missing setting — it's the correct fallback
-for when you **cannot** change the gateway/WAF (e.g. it's run by an outsourced IT group).
-It fixes only the **CORS + TLS** layer and forwards everything else, streaming included,
-to your gateway unchanged. If you *can* get one CORS header added at the edge, do that
-instead and skip the proxy entirely.
+The add-in also expects model discovery and inference under the same Gateway URL.
+The proxy's optional LiteLLM mode maps those requests to the two API paths LiteLLM
+serves. See [Anthropic's gateway requirements][anthropic-gateway].
 
 [ms-cors]: https://learn.microsoft.com/en-us/office/dev/add-ins/develop/addressing-same-origin-policy-limitations
+[anthropic-gateway]: https://claude.com/docs/office-agents/third-party-platforms#gateway-requirements-for-it-teams
 
 ## Install
 
@@ -98,6 +97,23 @@ codesign -dvv "$(brew --prefix)/bin/claude-office"
 
 ## Configure & run
 
+For LiteLLM gateways that serve the model catalog at `/openai/v1/models` and
+Anthropic Messages at `/anthropic/v1/messages`:
+
+```sh
+claude-office set-upstream https://your-gateway.internal.example --litellm-anthropic
+claude-office url
+```
+
+Paste the printed URL (`https://127-0-0-1.local-ip.sh:8443/anthropic` by default)
+and your gateway API key into the add-in's **Gateway** tab. A connection already
+saved with the proxy's root URL also works. The proxy sends model discovery to
+`/openai/v1/models` and Messages to `/anthropic/v1/messages`, preserving the
+add-in's token, query strings, and streaming responses. Native web search
+requires a model and gateway that support Anthropic's server-side tool.
+
+For other gateways, configure transparent forwarding:
+
 ```sh
 # 1. Point it at YOUR gateway origin (scheme + host only).
 #    This also (re)starts the background service automatically — no sudo:
@@ -108,27 +124,26 @@ claude-office url
 ```
 
 > `set-upstream` runs `brew services restart claude-office` for you, so the new
-> upstream takes effect immediately. If Homebrew isn't available (e.g. you run the
-> binary standalone), start it yourself: `brew services start claude-office`.
+> upstream takes effect immediately. For a standalone binary without Homebrew,
+> start the proxy with `claude-office run`.
 
-In the add-in's **Gateway** tab set:
+With transparent forwarding, set the following in the add-in's **Gateway** tab:
 
 - **Gateway URL:** `https://127-0-0-1.local-ip.sh:8443/<your gateway's API path>`
   (e.g. append `/anthropic` if your gateway serves the Anthropic API under `/anthropic`)
 - **Token:** your gateway API key
 
-> You must be on your VPN/network — the proxy still reaches the gateway directly; it
-> only fixes the browser CORS/TLS layer.
+> Connect to the network or VPN that can reach your gateway.
 
 ## Commands
 
 | Command | Description |
 |---|---|
-| `claude-office set-upstream <url>` | Configure your gateway origin (required; no default) |
+| `claude-office set-upstream <https-origin> [--litellm-anthropic]` | Configure your gateway origin and optional LiteLLM routing |
 | `claude-office run` | Start the proxy (used by `brew services`) |
 | `claude-office url` | Print the add-in Gateway URL |
 | `claude-office config` | Show the resolved configuration |
-| `claude-office doctor` | Diagnostics: cert status and upstream reachability |
+| `claude-office doctor` | Check certificates and gateway reachability. In LiteLLM mode, probe model discovery without sending a token |
 
 ## Configuration
 
@@ -140,8 +155,10 @@ Resolved in this order: environment variable → config file → error.
 | HTTPS port | `CLAUDE_OFFICE_HTTPS_PORT` | `httpsPort` | `8443` |
 | HTTP port | `CLAUDE_OFFICE_HTTP_PORT` | `httpPort` | `8080` |
 | Hostname | `CLAUDE_OFFICE_HOSTNAME` | `hostname` | `127-0-0-1.local-ip.sh` |
+| LiteLLM Anthropic routing | | `litellmAnthropic` | `false` |
 
 Config lives in `${XDG_CONFIG_HOME:-~/.config}/claude-office/config.json`.
+Run `set-upstream` without the flag to restore transparent forwarding.
 
 ## How the TLS cert works
 
