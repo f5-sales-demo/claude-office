@@ -18,12 +18,14 @@
 // Config resolution: env CLAUDE_OFFICE_UPSTREAM > config.json > (error).
 import https from 'node:https';
 import http from 'node:http';
+import net from 'node:net';
 import tls from 'node:tls';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { once } from 'node:events';
 
 const VERSION = '0.2.1'; // x-release-please-version
 
@@ -38,9 +40,11 @@ const SELF_KEY = path.join(DIR, 'localhost.key');
 // Public, non-sensitive constants (safe to ship):
 const LOCALIP_CERT_URL = 'https://local-ip.sh/server.pem';
 const LOCALIP_KEY_URL = 'https://local-ip.sh/server.key';
+const LOOPBACK = '127.0.0.1';
+const AUTO_PORT_COMMAND = 'claude-office set-ports --https-port auto';
+const RESTART_COMMAND = 'brew services restart claude-office';
+const SET_PORTS_USAGE = 'claude-office set-ports [--https-port <number|auto>] [--http-port <number|off>]';
 const DEFAULTS = {
-  httpsPort: 8443,
-  httpPort: 8080,
   hostname: '127-0-0-1.local-ip.sh', // resolves to 127.0.0.1, matches *.local-ip.sh cert
   allowedOriginSuffixes: ['pivot.claude.ai', 'claude.ai'], // add-in task pane (pivot.claude.ai) + OAuth (claude.ai)
   litellmAnthropic: false,
@@ -54,16 +58,79 @@ const log = (m) => console.log(`[claude-office] ${m}`);
 const die = (m) => { console.error(`[claude-office] ${m}`); process.exit(1); };
 
 function ensureDir() { fs.mkdirSync(DIR, { recursive: true }); }
-function readConfigFile() { try { return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); } catch { return {}; } }
-function writeConfigFile(cfg) { ensureDir(); fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2) + '\n', { mode: 0o600 }); }
+function readConfigFile() {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) throw new Error('expected a JSON object');
+    return cfg;
+  } catch (err) {
+    if (err.code === 'ENOENT') return {};
+    die(`cannot read ${CONFIG_FILE}: ${err.message}`);
+  }
+}
+
+function writeConfigFile(cfg) {
+  ensureDir();
+  const pending = fs.mkdtempSync(path.join(DIR, '.config-'));
+  try {
+    const file = path.join(pending, 'config.json');
+    fs.writeFileSync(file, JSON.stringify(cfg, null, 2) + '\n', { mode: 0o600 });
+    fs.renameSync(file, CONFIG_FILE);
+  } finally {
+    fs.rmSync(pending, { recursive: true, force: true });
+  }
+}
+
+function parsePort(value, name) {
+  const port = Number(value);
+  if ((typeof value !== 'number' && typeof value !== 'string') || !/^\d+$/.test(String(value)) ||
+      !Number.isInteger(port) || port < 1 || port > 65535) {
+    die(`invalid ${name}: expected an integer from 1 to 65535`);
+  }
+  return port;
+}
+
+function parseHttpPort(value = 'off') {
+  return value === 'off' ? 'off' : parsePort(value, "HTTP port (or 'off')");
+}
+
+function checkDistinctPorts(httpsPort, httpPort) {
+  if (httpsPort === httpPort) die('HTTPS and HTTP ports must be different.');
+}
+
+function requireHttpsPort(cfg) {
+  if (cfg.httpsPort === undefined) {
+    die(`no HTTPS port configured. Run: ${AUTO_PORT_COMMAND}\n` +
+      '  For a foreground run, you can also set CLAUDE_OFFICE_HTTPS_PORT.');
+  }
+}
+
+async function listen(server, port) {
+  server.listen(port, LOOPBACK);
+  await once(server, 'listening');
+}
+
+async function allocatePort(excluded) {
+  const server = net.createServer((socket) => socket.destroy());
+  try {
+    await listen(server, 0);
+    const { port } = server.address();
+    if (excluded.includes(port)) return await allocatePort(excluded);
+    return port;
+  } finally {
+    server.close();
+  }
+}
 
 function resolveConfig() {
   const file = readConfigFile();
   const cfg = { ...DEFAULTS, ...file };
   const raw = process.env.CLAUDE_OFFICE_UPSTREAM || file.upstream || '';
   cfg.upstream = raw ? normalizeOrigin(raw) : '';
-  if (process.env.CLAUDE_OFFICE_HTTPS_PORT) cfg.httpsPort = Number(process.env.CLAUDE_OFFICE_HTTPS_PORT);
-  if (process.env.CLAUDE_OFFICE_HTTP_PORT) cfg.httpPort = Number(process.env.CLAUDE_OFFICE_HTTP_PORT);
+  const httpsPort = process.env.CLAUDE_OFFICE_HTTPS_PORT || file.httpsPort;
+  cfg.httpsPort = httpsPort === undefined ? undefined : parsePort(httpsPort, 'HTTPS port');
+  cfg.httpPort = parseHttpPort(process.env.CLAUDE_OFFICE_HTTP_PORT || file.httpPort);
+  checkDistinctPorts(cfg.httpsPort, cfg.httpPort);
   if (process.env.CLAUDE_OFFICE_HOSTNAME) cfg.hostname = process.env.CLAUDE_OFFICE_HOSTNAME;
   return cfg;
 }
@@ -205,6 +272,7 @@ async function cmdRun() {
       '  Set it with:  claude-office set-upstream https://your-gateway.internal.example\n' +
       '  or export CLAUDE_OFFICE_UPSTREAM. This tool ships with no default endpoint.');
   }
+  requireHttpsPort(cfg);
   await provisionPublicCert();
   provisionSelfSigned();
   const publicCtx = loadCtx(PUB_CERT, PUB_KEY);
@@ -223,16 +291,28 @@ async function cmdRun() {
   const onClientError = (err, sock) => { log(`client error: ${err.message}`); try { sock.destroy(); } catch { /* noop */ } };
 
   const httpsServer = https.createServer(tlsOptions, handler).on('clientError', onClientError);
-  const httpServer = http.createServer(handler).on('clientError', onClientError);
-  httpsServer.listen(cfg.httpsPort, '127.0.0.1', () => log(`HTTPS on https://localhost:${cfg.httpsPort} -> ${cfg.upstream}`));
-  httpServer.listen(cfg.httpPort, '127.0.0.1', () => {
-    log(`HTTP  on http://localhost:${cfg.httpPort}  -> ${cfg.upstream}`);
-    log(`add-in Gateway URL: ${gatewayUrl(cfg)}`);
-  });
+  try {
+    await listen(httpsServer, cfg.httpsPort);
+  } catch (err) {
+    const override = process.env.CLAUDE_OFFICE_HTTPS_PORT ? '\n  Unset CLAUDE_OFFICE_HTTPS_PORT to use the saved port.' : '';
+    die(`could not listen on HTTPS port ${cfg.httpsPort}: ${err.message}\n` +
+      `  Run: ${AUTO_PORT_COMMAND}\n  Then run: ${RESTART_COMMAND} (or restart a foreground run).${override}`);
+  }
+  log(`HTTPS on https://localhost:${cfg.httpsPort} -> ${cfg.upstream}`);
+  if (cfg.httpPort !== 'off') {
+    const httpServer = http.createServer(handler).on('clientError', onClientError);
+    try {
+      await listen(httpServer, cfg.httpPort);
+      log(`HTTP  on http://localhost:${cfg.httpPort}  -> ${cfg.upstream}`);
+    } catch (err) {
+      console.warn(`[claude-office] could not listen on optional HTTP port ${cfg.httpPort}: ${err.message}`);
+    }
+  }
+  log(`add-in Gateway URL: ${gatewayUrl(cfg)}`);
   setInterval(() => { provisionPublicCert().catch(() => {}); }, REFRESH_MS).unref();
 }
 
-function cmdSetUpstream(arg, flags) {
+async function cmdSetUpstream(arg, flags) {
   const litellmAnthropic = flags.length === 1 && flags[0] === '--litellm-anthropic';
   if (!arg || arg.startsWith('-') || (flags.length && !litellmAnthropic)) {
     die('usage: claude-office set-upstream <https-origin> [--litellm-anthropic]');
@@ -240,12 +320,44 @@ function cmdSetUpstream(arg, flags) {
   const origin = normalizeOrigin(arg);
   if (litellmAnthropic && !origin.startsWith('https://')) die('LiteLLM Anthropic mode requires an HTTPS gateway origin.');
   const cfg = readConfigFile();
+  const httpPort = parseHttpPort(cfg.httpPort);
+  cfg.httpsPort = cfg.httpsPort === undefined
+    ? await allocatePort([httpPort])
+    : parsePort(cfg.httpsPort, 'HTTPS port');
+  checkDistinctPorts(cfg.httpsPort, httpPort);
   cfg.upstream = origin;
   if (litellmAnthropic) cfg.litellmAnthropic = true;
   else delete cfg.litellmAnthropic;
   writeConfigFile(cfg);
-  log(`upstream set to ${origin}  (config: ${CONFIG_FILE})`);
+  log(`upstream set to ${origin} on HTTPS port ${cfg.httpsPort} (config: ${CONFIG_FILE})`);
   restartService();
+}
+
+async function cmdSetPorts(args) {
+  const ports = {};
+  if (!args.length) die(`usage: ${SET_PORTS_USAGE}`);
+  for (let i = 0; i < args.length; i += 2) {
+    const [flag, value] = args.slice(i, i + 2);
+    if ((flag !== '--https-port' && flag !== '--http-port') || !value || value.startsWith('--') || flag in ports) {
+      die(`usage: ${SET_PORTS_USAGE}`);
+    }
+    ports[flag] = value;
+  }
+  const cfg = readConfigFile();
+  const httpPort = parseHttpPort(ports['--http-port'] ?? cfg.httpPort);
+  const rawHttpsPort = ports['--https-port'] ?? cfg.httpsPort;
+  let httpsPort;
+  if (ports['--https-port'] === 'auto') {
+    httpsPort = await allocatePort([httpPort, Number(cfg.httpsPort)]);
+  } else if (rawHttpsPort !== undefined) {
+    httpsPort = parsePort(rawHttpsPort, 'HTTPS port');
+  }
+  checkDistinctPorts(httpsPort, httpPort);
+  cfg.httpsPort = httpsPort;
+  cfg.httpPort = httpPort;
+  writeConfigFile(cfg);
+  log(`saved ports (HTTPS: ${httpsPort ?? 'unconfigured'}, HTTP: ${httpPort})`);
+  log(`apply on restart: ${RESTART_COMMAND} (or restart a foreground run)`);
 }
 
 // Best-effort (re)start of the Homebrew background service so a changed upstream
@@ -270,16 +382,32 @@ function cmdConfig() {
 
 function cmdUrl() {
   const cfg = resolveConfig();
+  requireHttpsPort(cfg);
   console.log(gatewayUrl(cfg));
   if (!cfg.litellmAnthropic) {
     console.log('# append your gateway\'s API path (e.g. /anthropic) — the same path your gateway serves.');
   }
 }
 
+async function portStatus(port) {
+  if (port === undefined) return 'unconfigured';
+  if (port === 'off') return 'disabled';
+  const probe = net.createServer((socket) => socket.destroy());
+  try {
+    await listen(probe, port);
+    return `${port} (available)`;
+  } catch (err) {
+    return `${port} (${err.code === 'EADDRINUSE' ? 'in use' : `unavailable: ${err.message}`})`;
+  } finally {
+    probe.close();
+  }
+}
+
 async function cmdDoctor() {
   const cfg = resolveConfig();
   console.log(`upstream:        ${cfg.upstream || '(NOT SET — run: claude-office set-upstream <url>)'}`);
-  console.log(`https/http port: ${cfg.httpsPort} / ${cfg.httpPort}`);
+  console.log(`https port:      ${await portStatus(cfg.httpsPort)}`);
+  console.log(`http port:       ${await portStatus(cfg.httpPort)}`);
   console.log(`hostname:        ${cfg.hostname}`);
   console.log(`public cert:     ${fs.existsSync(PUB_CERT) ? `present, ~${Math.round(certDaysLeft(PUB_CERT))}d left` : 'absent'}`);
   console.log(`self-signed:     ${fs.existsSync(SELF_CERT) ? 'present' : 'absent'}`);
@@ -307,23 +435,26 @@ function cmdHelp() {
 Usage:
   claude-office set-upstream <https-origin> [--litellm-anthropic]
                                      Configure your gateway and optionally enable LiteLLM routing
+  ${SET_PORTS_USAGE}
+                                     Save listener settings (first setup assigns HTTPS; HTTP defaults to off)
   claude-office run                  Start the proxy (used by 'brew services')
   claude-office url                  Print the add-in Gateway URL
   claude-office config              Show resolved config
-  claude-office doctor              Diagnostics (cert status, upstream reachability)
+  claude-office doctor              Diagnostics (local ports, cert status, upstream reachability)
   claude-office version             Print the version
 
 Configure your own gateway; nothing is hardcoded:
   claude-office set-upstream https://your-gateway.internal.example`);
 }
 
-const [cmd, arg, ...flags] = process.argv.slice(2);
+const [cmd, ...args] = process.argv.slice(2);
 switch (cmd || 'run') {
-  case 'run': cmdRun(); break;
-  case 'set-upstream': cmdSetUpstream(arg, flags); break;
+  case 'run': await cmdRun(); break;
+  case 'set-upstream': await cmdSetUpstream(args[0], args.slice(1)); break;
+  case 'set-ports': await cmdSetPorts(args); break;
   case 'config': cmdConfig(); break;
   case 'url': cmdUrl(); break;
-  case 'doctor': cmdDoctor(); break;
+  case 'doctor': await cmdDoctor(); break;
   case 'version': case '--version': case '-v': console.log(`claude-office ${VERSION}`); break;
   case 'help': case '-h': case '--help': cmdHelp(); break;
   default: console.error(`unknown command: ${cmd}`); cmdHelp(); process.exit(1);

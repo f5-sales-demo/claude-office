@@ -28,7 +28,9 @@ jobs:
           set -euo pipefail
           ./claude-office help | grep -q "claude-office"
           # run with no upstream configured must fail with guidance, not start
-          if CLAUDE_OFFICE_DIR="$(mktemp -d)" ./claude-office run; then
+          config_dir="$(mktemp -d)"
+          trap 'rm -rf "$config_dir"' EXIT
+          if CLAUDE_OFFICE_DIR="$config_dir" ./claude-office run; then
             echo "expected non-zero exit when no upstream configured"; exit 1
           fi
           echo "smoke tests passed"

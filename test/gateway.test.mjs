@@ -6,6 +6,7 @@ import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -30,7 +31,7 @@ async function freePort() {
   return port;
 }
 
-test('LiteLLM Gateway mode', { timeout: 25_000 }, async (t) => {
+function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-office-test-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const cert = path.join(dir, 'localip.pem');
@@ -40,6 +41,62 @@ test('LiteLLM Gateway mode', { timeout: 25_000 }, async (t) => {
   { stdio: 'ignore' });
   fs.copyFileSync(cert, path.join(dir, 'localhost.pem'));
   fs.copyFileSync(key, path.join(dir, 'localhost.key'));
+  return {
+    dir, cert, key,
+    env: {
+      PATH: '/usr/bin:/bin',
+      CLAUDE_OFFICE_DIR: dir,
+      NODE_EXTRA_CA_CERTS: cert,
+      NODE_OPTIONS: '--dns-result-order=ipv4first',
+    },
+  };
+}
+
+function cli(env, ...args) {
+  return run(command, [...baseArgs, ...args], { env, timeout: 5_000 });
+}
+
+function httpsRequest(port, cert, target, { method, headers, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = https.request({ host: '127.0.0.1', servername: 'localhost', port, path: target,
+      ca: fs.readFileSync(cert), method, headers, signal: AbortSignal.timeout(3_000) }, (res) => {
+      if (res.statusCode === 204) res.resume();
+      resolve(new Response(res.statusCode === 204 ? null : Readable.toWeb(res), {
+        status: res.statusCode, headers: res.headers,
+      }));
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+async function withProxy(t, env, port, check) {
+  const child = spawn(command, [...baseArgs, 'run'], { env, signal: t.signal });
+  try {
+    let stdout = '';
+    let stderr = '';
+    await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', (code) => reject(new Error(`proxy exited (${code}): ${stdout}${stderr}`)));
+      child.stderr.on('data', (chunk) => { stderr += chunk; });
+      child.stdout.on('data', (chunk) => {
+        stdout += chunk;
+        if (stdout.includes(`add-in Gateway URL: https://127-0-0-1.local-ip.sh:${port}`)) resolve();
+      });
+    });
+    await check();
+    return { stdout, stderr };
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, 'exit');
+      child.kill();
+      await exited;
+    }
+  }
+}
+
+test('LiteLLM Gateway mode over HTTPS', { timeout: 25_000 }, async (t) => {
+  const { cert, key, env } = fixture(t);
 
   const catalog = { object: 'list', data: [{ id: 'test-model', object: 'model' }] };
   const start = 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_test"}}\n\n';
@@ -75,53 +132,23 @@ test('LiteLLM Gateway mode', { timeout: 25_000 }, async (t) => {
     return promisify(gateway.close.bind(gateway))();
   });
   const origin = `https://localhost:${gatewayPort}`;
-  const httpPort = await freePort();
-  const httpsPort = await freePort();
-  const env = {
-    PATH: '/usr/bin:/bin',
-    CLAUDE_OFFICE_DIR: dir,
-    CLAUDE_OFFICE_HTTP_PORT: String(httpPort),
-    CLAUDE_OFFICE_HTTPS_PORT: String(httpsPort),
-    NODE_EXTRA_CA_CERTS: cert,
-    NODE_OPTIONS: '--dns-result-order=ipv4first',
-  };
-  const cli = (...args) => run(command, [...baseArgs, ...args], { env, timeout: 5_000 });
-  const request = (target, options = {}) => fetch(`http://127.0.0.1:${httpPort}${target}`, {
-    ...options, signal: AbortSignal.timeout(3_000),
-  });
 
-  async function withProxy(check) {
-    const child = spawn(command, [...baseArgs, 'run'], { env, signal: t.signal });
-    try {
-      let output = '';
-      await new Promise((resolve, reject) => {
-        child.once('error', reject);
-        child.once('exit', (code) => reject(new Error(`proxy exited (${code}): ${output}`)));
-        child.stderr.on('data', (chunk) => { output += chunk; });
-        child.stdout.on('data', (chunk) => {
-          output += chunk;
-          if (output.includes('add-in Gateway URL:')) resolve();
-        });
-      });
-      await check();
-    } finally {
-      if (child.exitCode === null && child.signalCode === null) {
-        const exited = once(child, 'exit');
-        child.kill();
-        await exited;
-      }
-    }
-  }
-
-  await assert.rejects(cli('set-upstream', origin, '--unknown'), { code: 1 });
-  await cli('set-upstream', origin, '--litellm-anthropic');
-  assert.equal((await cli('url')).stdout.trim(), `https://127-0-0-1.local-ip.sh:${httpsPort}/anthropic`);
-  assert.match((await cli('doctor')).stdout, /HTTP 401 .*authentication required/);
+  await assert.rejects(cli(env, 'set-upstream', origin, '--unknown'), { code: 1 });
+  await cli(env, 'set-upstream', origin, '--litellm-anthropic');
+  const savedUrl = (await cli(env, 'url')).stdout.trim();
+  const httpsPort = Number(new URL(savedUrl).port);
+  assert.ok(httpsPort >= 1 && httpsPort <= 65535);
+  assert.equal(savedUrl, `https://127-0-0-1.local-ip.sh:${httpsPort}/anthropic`);
+  const request = (target, options) => httpsRequest(httpsPort, cert, target, options);
+  const beforeStart = (await cli(env, 'doctor')).stdout;
+  assert.match(beforeStart, new RegExp(`https port:\\s+${httpsPort} \\(available\\)`));
+  assert.match(beforeStart, /http port:\s+disabled/);
+  assert.match(beforeStart, /HTTP 401 .*authentication required/);
   html = true;
-  assert.match((await cli('doctor')).stdout, /HTTP 200 .*unexpected HTML/);
+  assert.match((await cli(env, 'doctor')).stdout, /HTTP 200 .*unexpected HTML/);
   html = false;
 
-  await withProxy(async () => {
+  await withProxy(t, env, httpsPort, async () => {
     for (const [prefix, auth] of [['/anthropic', { 'x-api-key': 'fixture' }], ['', { authorization: 'Bearer fixture' }]]) {
       const models = await request(`${prefix}/v1/models?after_id=a%2fb&limit=1`, {
         headers: { origin: addInOrigin, ...auth },
@@ -187,13 +214,81 @@ test('LiteLLM Gateway mode', { timeout: 25_000 }, async (t) => {
     }
   });
 
-  await cli('set-upstream', origin);
-  assert.match((await cli('url')).stdout, /<PATH>/);
-  await withProxy(async () => {
+  await withProxy(t, env, httpsPort, async () => {
+    assert.equal((await cli(env, 'url')).stdout.trim(), savedUrl);
+    const response = await request('/anthropic/v1/models', { headers: { 'x-api-key': 'fixture' } });
+    assert.deepEqual(await response.json(), catalog);
+  });
+
+  await cli(env, 'set-upstream', origin);
+  assert.match((await cli(env, 'url')).stdout, new RegExp(`:${httpsPort}<PATH>`));
+  await withProxy(t, env, httpsPort, async () => {
     for (const target of ['/v1/models', '/anthropic/v1/models', '/v1/messages']) {
       const response = await request(target, { method: target.endsWith('/messages') ? 'POST' : 'GET' });
       assert.equal(response.status, 404);
       assert.equal(lastRequest.url, target);
     }
   });
+});
+
+test('persistent port settings and loopback bind failures', { timeout: 25_000 }, async (t) => {
+  const { env, cert, dir } = fixture(t);
+  const configFile = path.join(dir, 'config.json');
+  const saved = () => JSON.parse(fs.readFileSync(configFile, 'utf8'));
+  const occupied = net.createServer((socket) => socket.destroy());
+  const busyPort = await listen(occupied);
+  const upstream = `https://127.0.0.1:${busyPort}`;
+  t.after(() => promisify(occupied.close.bind(occupied))());
+
+  const foreground = { ...env, CLAUDE_OFFICE_UPSTREAM: upstream };
+  await assert.rejects(cli(foreground, 'run'), { code: 1, stderr: /set-ports --https-port auto/ });
+  const explicit = { ...foreground, CLAUDE_OFFICE_HTTPS_PORT: String(await freePort()) };
+  await withProxy(t, explicit, explicit.CLAUDE_OFFICE_HTTPS_PORT, async () => {
+    assert.equal((await httpsRequest(explicit.CLAUDE_OFFICE_HTTPS_PORT, cert, '/', { method: 'OPTIONS' })).status, 204);
+  });
+
+  // An existing installation can pin its URL without changing its gateway or routing mode.
+  fs.writeFileSync(configFile, JSON.stringify({ upstream, litellmAnthropic: true }));
+  assert.match((await cli(env, 'doctor')).stdout, /https port:\s+unconfigured/);
+  assert.match((await cli(explicit, 'set-ports', '--https-port', String(busyPort))).stdout, /brew services restart claude-office/);
+  assert.deepEqual(saved(), { upstream, litellmAnthropic: true, httpsPort: busyPort, httpPort: 'off' });
+  assert.match((await cli(env, 'url')).stdout, new RegExp(`:${busyPort}/anthropic`));
+  assert.match((await cli(explicit, 'url')).stdout, new RegExp(`:${explicit.CLAUDE_OFFICE_HTTPS_PORT}/anthropic`));
+  assert.match((await cli(env, 'doctor')).stdout, new RegExp(`https port:\\s+${busyPort} \\(in use\\)`));
+
+  await assert.rejects(cli(env, 'run'), (err) => {
+    assert.equal(err.code, 1);
+    assert.match(err.stderr, new RegExp(`could not listen on HTTPS port ${busyPort}`));
+    assert.match(err.stderr, /claude-office set-ports --https-port auto/);
+    assert.doesNotMatch(err.stdout, /add-in Gateway URL/);
+    return true;
+  });
+  assert.equal(saved().httpsPort, busyPort);
+  for (const args of [[], ['--https-port'], ['--http-port', 'off', '--http-port', 'off'], ['--unknown', '1234']]) {
+    await assert.rejects(cli(env, 'set-ports', ...args), { code: 1, stderr: /usage: claude-office set-ports/ });
+  }
+  for (const port of ['0', '65536', '-1', '3.5', '0x20']) {
+    await assert.rejects(cli(env, 'set-ports', '--https-port', port), { code: 1, stderr: /integer from 1 to 65535/ });
+  }
+  await assert.rejects(cli(env, 'set-ports', '--http-port', String(busyPort)), { code: 1, stderr: /ports must be different/ });
+  await assert.rejects(cli({ ...env, CLAUDE_OFFICE_HTTP_PORT: 'auto' }, 'run'), { code: 1, stderr: /invalid HTTP port/ });
+  assert.deepEqual(saved(), { upstream, litellmAnthropic: true, httpsPort: busyPort, httpPort: 'off' });
+
+  await cli(env, 'set-ports', '--https-port', 'auto', '--http-port', String(busyPort));
+  const { httpsPort } = saved();
+  assert.notEqual(httpsPort, busyPort);
+  const { stderr } = await withProxy(t, env, httpsPort, async () => {
+    assert.equal((await httpsRequest(httpsPort, cert, '/', { method: 'OPTIONS' })).status, 204);
+  });
+  assert.match(stderr, new RegExp(`could not listen on optional HTTP port ${busyPort}`));
+  assert.match((await cli(env, 'doctor')).stdout, new RegExp(`http port:\\s+${busyPort} \\(in use\\)`));
+  assert.match((await cli({ ...env, CLAUDE_OFFICE_HTTP_PORT: 'off' }, 'doctor')).stdout, /http port:\s+disabled/);
+
+  await cli(env, 'set-ports', '--http-port', 'off');
+  const httpPort = await freePort();
+  await withProxy(t, { ...env, CLAUDE_OFFICE_HTTP_PORT: String(httpPort) }, httpsPort, async () => {
+    const response = await fetch(`http://127.0.0.1:${httpPort}/`, { method: 'OPTIONS', signal: AbortSignal.timeout(3_000) });
+    assert.equal(response.status, 204);
+  });
+  assert.deepEqual(saved(), { upstream, litellmAnthropic: true, httpsPort, httpPort: 'off' });
 });
