@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.2](https://github.com/f5-sales-demo/claude-office/compare/v0.3.1...v0.3.2) (2026-12-21)
+
+
+### Bug Fixes
+
+* verify Office proxy readiness in doctor ([#28](https://github.com/f5-sales-demo/claude-office/issues/28)) ([49e7da3](https://github.com/f5-sales-demo/claude-office/commit/49e7da38b054b6a4a0b1fa8a63e7438ad4a61f6a))
+
 ## [0.3.1](https://github.com/f5-sales-demo/claude-office/compare/v0.3.0...v0.3.1) (2026-12-21)
 
 
