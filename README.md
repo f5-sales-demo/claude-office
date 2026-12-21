@@ -58,9 +58,8 @@ claude-office doctor
 ```
 
 If the service is stopped, run `brew services start claude-office`. `doctor`
-checks the ports, certificates, and gateway reachability. It reports the proxy's
-port as `in use` while the proxy is running. If the gateway is unreachable,
-check your network or VPN connection.
+checks local HTTPS, Office preflight, and upstream reachability separately.
+If the gateway is unreachable, check your network or VPN connection.
 
 If another process occupies the HTTPS port and prevents startup, assign a new
 port, restart the service, and update **Gateway URL** as in step 3.

@@ -41,6 +41,7 @@ const SELF_KEY = path.join(DIR, 'localhost.key');
 const LOCALIP_CERT_URL = 'https://local-ip.sh/server.pem';
 const LOCALIP_KEY_URL = 'https://local-ip.sh/server.key';
 const LOOPBACK = '127.0.0.1';
+const OFFICE_ORIGIN = 'https://pivot.claude.ai';
 const AUTO_PORT_COMMAND = 'claude-office set-ports --https-port auto';
 const RESTART_COMMAND = 'brew services restart claude-office';
 const SET_PORTS_USAGE = 'claude-office set-ports [--https-port <number|auto>] [--http-port <number|off>]';
@@ -54,8 +55,9 @@ const REFRESH_MS = 7 * 24 * 60 * 60 * 1000;
 const HOP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
   'te', 'trailer', 'transfer-encoding', 'upgrade']);
 
-const log = (m) => console.log(`[claude-office] ${m}`);
-const die = (m) => { console.error(`[claude-office] ${m}`); process.exit(1); };
+const logLine = (m) => `[claude-office] ${new Date().toISOString()} ${m}`;
+const log = (m) => console.log(logLine(m));
+const die = (m) => { console.error(logLine(m)); process.exit(1); };
 
 function ensureDir() { fs.mkdirSync(DIR, { recursive: true }); }
 function readConfigFile() {
@@ -273,6 +275,7 @@ async function cmdRun() {
       '  or export CLAUDE_OFFICE_UPSTREAM. This tool ships with no default endpoint.');
   }
   requireHttpsPort(cfg);
+  log(`starting proxy on HTTPS port ${cfg.httpsPort}`);
   await provisionPublicCert();
   provisionSelfSigned();
   const publicCtx = loadCtx(PUB_CERT, PUB_KEY);
@@ -305,7 +308,7 @@ async function cmdRun() {
       await listen(httpServer, cfg.httpPort);
       log(`HTTP  on http://localhost:${cfg.httpPort}  -> ${cfg.upstream}`);
     } catch (err) {
-      console.warn(`[claude-office] could not listen on optional HTTP port ${cfg.httpPort}: ${err.message}`);
+      console.warn(logLine(`could not listen on optional HTTP port ${cfg.httpPort}: ${err.message}`));
     }
   }
   log(`add-in Gateway URL: ${gatewayUrl(cfg)}`);
@@ -367,7 +370,7 @@ async function cmdSetPorts(args) {
 function restartService() {
   try {
     execFileSync('brew', ['services', 'restart', 'claude-office'], { stdio: 'ignore' });
-    log('restarted the background service (brew) so the new upstream is live');
+    log('requested a background service restart (brew)');
   } catch {
     log('to run it in the background:  brew services start claude-office');
   }
@@ -403,6 +406,41 @@ async function portStatus(port) {
   }
 }
 
+async function localProxyStatus(cfg) {
+  if (cfg.httpsPort === undefined) return 'unconfigured';
+  try {
+    const response = await new Promise((resolve, reject) => {
+      const request = https.request({
+        host: LOOPBACK,
+        port: cfg.httpsPort,
+        servername: cfg.hostname,
+        method: 'OPTIONS',
+        headers: {
+          Host: `${cfg.hostname}:${cfg.httpsPort}`,
+          Origin: OFFICE_ORIGIN,
+          'Access-Control-Request-Method': 'GET',
+          'Access-Control-Request-Headers': 'x-api-key',
+        },
+        signal: AbortSignal.timeout(2_000),
+      }, (res) => {
+        res.resume();
+        resolve(res);
+      });
+      request.on('error', reject);
+      request.end();
+    });
+    if (response.statusCode === 204 &&
+        response.headers['access-control-allow-origin'] === OFFICE_ORIGIN &&
+        response.headers['access-control-allow-methods']?.split(/,\s*/).includes('GET') &&
+        response.headers['access-control-allow-headers'] === 'x-api-key') {
+      return 'ready (HTTPS and Office preflight passed)';
+    }
+    return `unexpected Office preflight (HTTP ${response.statusCode})`;
+  } catch (err) {
+    return `unavailable (${err.code || err.message})`;
+  }
+}
+
 async function cmdDoctor() {
   const cfg = resolveConfig();
   console.log(`upstream:        ${cfg.upstream || '(NOT SET — run: claude-office set-upstream <url>)'}`);
@@ -411,6 +449,7 @@ async function cmdDoctor() {
   console.log(`hostname:        ${cfg.hostname}`);
   console.log(`public cert:     ${fs.existsSync(PUB_CERT) ? `present, ~${Math.round(certDaysLeft(PUB_CERT))}d left` : 'absent'}`);
   console.log(`self-signed:     ${fs.existsSync(SELF_CERT) ? 'present' : 'absent'}`);
+  console.log(`local proxy:     ${await localProxyStatus(cfg)}`);
   if (cfg.upstream) {
     try {
       if (cfg.litellmAnthropic) {
@@ -440,7 +479,7 @@ Usage:
   claude-office run                  Start the proxy (used by 'brew services')
   claude-office url                  Print the add-in Gateway URL
   claude-office config              Show resolved config
-  claude-office doctor              Diagnostics (local ports, cert status, upstream reachability)
+  claude-office doctor              Check local HTTPS, Office preflight, and gateway reachability
   claude-office version             Print the version
 
 Configure your own gateway; nothing is hardcoded:
