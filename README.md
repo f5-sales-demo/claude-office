@@ -85,7 +85,16 @@ brew services restart claude-office
 ```
 
 Run `claude-office set-model-deployments MODEL` and restart to clear the pin.
-The service log records failed request status and IDs when available.
+The proxy retries the encrypted-search validation error once and remembers the
+issuing deployment after a completed stream. Requests larger than 16 MiB and
+requests the proxy cannot inspect are forwarded unchanged. The service log
+records the reason pinning was skipped, failed request status, and request IDs
+when available.
+
+If the gateway returns a proxy HTTP 504, check the service log for the phase
+that timed out. The proxy allows 10 seconds to connect and establish TLS,
+120 seconds for response headers after the upload, and 120 seconds between
+upstream response chunks.
 
 ## Upgrade
 
