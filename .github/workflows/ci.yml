@@ -5,17 +5,42 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_call:
+    inputs:
+      ref:
+        description: Git ref to check out for release verification
+        type: string
+
+permissions:
+  contents: read
 
 jobs:
+  ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Gateway integration tests
+        run: node --test test/gateway.test.mjs
+
   smoke:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.3"
+          bun-version: "1.5.0"
 
       - name: Compile
         run: bun build ./proxy.mjs --compile --outfile claude-office
@@ -26,7 +51,7 @@ jobs:
       - name: CLI smoke tests
         run: |
           set -euo pipefail
-          ./claude-office help | grep -q "claude-office"
+          grep -q "claude-office" <<< "$(./claude-office help)"
           # run with no upstream configured must fail with guidance, not start
           config_dir="$(mktemp -d)"
           trap 'rm -rf "$config_dir"' EXIT
