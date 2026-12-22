@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.4](https://github.com/f5-sales-demo/claude-office/compare/v0.3.3...v0.3.4) (2026-12-22)
+
+
+### Bug Fixes
+
+* harden Office gateway streaming and recovery ([#34](https://github.com/f5-sales-demo/claude-office/issues/34)) ([547a447](https://github.com/f5-sales-demo/claude-office/commit/547a447d8fa55083f7338f16b734717129ccef91))
+
 ## [0.3.3](https://github.com/f5-sales-demo/claude-office/compare/v0.3.2...v0.3.3) (2026-12-21)
 
 
